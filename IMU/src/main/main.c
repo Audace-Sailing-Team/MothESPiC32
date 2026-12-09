@@ -182,7 +182,7 @@ static esp_err_t bno055_setup(void) {
     u8 dev_addr = bno055_detect_addr();
     if (dev_addr == 0) {
         ESP_LOGE(TAG, "BNO055 non trovato sul bus I2C (SDA=GPIO%d, SCL=GPIO%d)",
-                 I2C_MASTER_SDA_IO, I2C_MASTER_SCL_IO);
+                I2C_MASTER_SDA_IO, I2C_MASTER_SCL_IO);
         return ESP_ERR_NOT_FOUND;
     }
 
