@@ -111,21 +111,21 @@ static void debug_task(void *arg)
             s8 imu_res = bno055_convert_float_euler_hpr_deg(&euler_hpr);
 
             if (sample.status == US_SAMPLE_VALID) {
-                float dist_mm = (sample.echo_duration_us * 0.343f) / 2.0f;
+                float dist_mm = (sample.echo_high_us * 0.343f) / 2.0f;
 
                 if (imu_res == BNO055_SUCCESS) {
                     ESP_LOGI(TAG, "[#%lu] Dist: %.1f mm | H: %.2f° R: %.2f° P: %.2f° | Dropped: %lu",
-                            (unsigned long)sample.seq,
+                            (unsigned long)sample.sequence,
                             dist_mm,
                             euler_hpr.h, euler_hpr.r, euler_hpr.p,
                             (unsigned long)us_acquisition_dropped());
                 } else {
                     ESP_LOGW(TAG, "[#%lu] Dist: %.1f mm | Errore lettura IMU",
-                            (unsigned long)sample.seq, dist_mm);
+                            (unsigned long)sample.sequence, dist_mm);
                 }
             } else {
                 ESP_LOGW(TAG, "[#%lu] Ultrasuoni status=%d (no echo/timeout)",
-                        (unsigned long)sample.seq, sample.status);
+                        (unsigned long)sample.sequence, sample.status);
             }
 
             if (count % 10 == 0) {
