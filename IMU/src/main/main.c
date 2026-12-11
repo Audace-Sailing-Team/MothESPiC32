@@ -1,7 +1,10 @@
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <string.h>
-#include "bno055.h"
+
 #include "driver/gpio.h"
-#include "driver/i2c.h"
+#include "driver/i2c_master.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_rom_sys.h"
@@ -9,7 +12,7 @@
 #include "freertos/task.h"
 
 /* --------------------------------------------------------------------------
- * Configurazione I2C e parametri BNO055
+ * Configurazione I2C e parametri BNO08x
  * -------------------------------------------------------------------------- */
 
 #define I2C_MASTER_NUM              I2C_NUM_0
@@ -19,120 +22,92 @@
 #define I2C_MASTER_SCL_IO           GPIO_NUM_22
 #define I2C_MASTER_SDA_IO           GPIO_NUM_21
 
-// 100 kHz per tollerare jumper lunghi o pull-up deboli (passare a 400 kHz solo con pull-up esterni da 2.2-4.7 kOhm).
-#define I2C_MASTER_FREQ_HZ          100000
+// Pin opzionali (impostare a GPIO_NUM_NC se non collegati)
+#define BNO08X_RST_GPIO             GPIO_NUM_NC
+#define BNO08X_INT_GPIO             GPIO_NUM_NC
+
+// Se il bus presenta errori di timeout/NACK senza pull-up esterni da 2.2-4.7 kOhm, ridurre a 100000.
+#define I2C_MASTER_FREQ_HZ          50000
 #define I2C_MASTER_TIMEOUT_MS       100
-// Timeout hardware al massimo (~13 ms a 80 MHz APB) per attendere il clock-stretching del BNO055.
-#define I2C_HW_TIMEOUT_MAX          0xFFFFF
+#define BNO08X_SCL_WAIT_US          20000   // Tollera il clock stretching del BNO08x (20 ms)
 
-#define BNO055_BOOT_DELAY_MS        800     // Tempo di avvio del BNO055 (~650 ms da datasheet)
-#define BNO055_INIT_RETRIES         5
-#define BNO055_INIT_RETRY_DELAY_MS  500
-#define BNO055_CHIP_ID_VALUE        0xA0    // Valore atteso nel registro CHIP_ID (0x00)
-#define BNO055_EULER_LSB_PER_DEG    16.0    // Scala Bosch: 1 LSB = 1/16 di grado
-#define BNO055_ACCEL_LSB_PER_MSQ    100.0   // Scala Bosch: 1 LSB = 0.01 m/s^2 (100 LSB = 1 m/s^2)
+#define BNO08X_I2C_ADDR_DEFAULT     0x4A    // DI/SA0 a GND
+#define BNO08X_I2C_ADDR_ALT         0x4B    // DI/SA0 a VDD
 
-#define FCS_LOOP_PERIOD_MS          10      // Periodo loop di acquisizione (10 ms = 100 Hz)
-
-static const char *TAG = "FCS_BNO055";
-static struct bno055_t bno_sensor;
+#define BNO08X_BOOT_DELAY_MS        300
+#define FCS_LOOP_PERIOD_MS          10      // 10 ms = 100 Hz
+#define FCS_REPORT_INTERVAL_US      (FCS_LOOP_PERIOD_MS * 1000U)
 
 /* --------------------------------------------------------------------------
- * Callback richieste dal driver Bosch BNO055
+ * Costanti protocollo SHTP / SH-2
  * -------------------------------------------------------------------------- */
 
-// Lettura registri via I2C
-static s8 bno055_i2c_read(u8 dev_addr, u8 reg_addr, u8 *reg_data, u8 cnt) {
-    esp_err_t err = i2c_master_write_read_device(
-        I2C_MASTER_NUM,
-        dev_addr,
-        &reg_addr, 1,
-        reg_data, cnt,
-        pdMS_TO_TICKS(I2C_MASTER_TIMEOUT_MS)
-    );
-    return (err == ESP_OK) ? BNO055_SUCCESS : BNO055_ERROR;
-}
+#define SHTP_MAX_PACKET_LEN         512
 
-// Scrittura registri via I2C (il primo byte del buffer e' l'indirizzo del registro)
-static s8 bno055_i2c_write(u8 dev_addr, u8 reg_addr, u8 *reg_data, u8 cnt) {
-    uint8_t buffer[cnt + 1];
-    buffer[0] = reg_addr;
-    if (cnt > 0) {
-        memcpy(&buffer[1], reg_data, cnt);
-    }
+#define SHTP_CH_COMMAND             0x00
+#define SHTP_CH_EXECUTABLE          0x01
+#define SHTP_CH_CONTROL             0x02
+#define SHTP_CH_INPUT_NORMAL        0x03
 
-    esp_err_t err = i2c_master_write_to_device(
-        I2C_MASTER_NUM,
-        dev_addr,
-        buffer, sizeof(buffer),
-        pdMS_TO_TICKS(I2C_MASTER_TIMEOUT_MS)
-    );
-    return (err == ESP_OK) ? BNO055_SUCCESS : BNO055_ERROR;
-}
+#define SH2_EXEC_CMD_RESET          0x01
 
-// Attesa in millisecondi su FreeRTOS
-static void bno055_delay_ms(u32 msec) {
-    vTaskDelay(pdMS_TO_TICKS(msec));
-}
+#define SH2_REPORT_PROD_ID_REQ      0xF9
+#define SH2_REPORT_PROD_ID_RESP     0xF8
+#define SH2_REPORT_SET_FEATURE      0xFD
+#define SH2_REPORT_BASE_TIMESTAMP   0xFB
+#define SH2_REPORT_TIMESTAMP_REBASE 0xFA
+
+#define SH2_SENSOR_ACCELEROMETER    0x01    // Q8  -> m/s^2
+#define SH2_SENSOR_ROTATION_VECTOR  0x05    // Q14 -> quaternione unitario, Q12 -> accuracy (rad)
+
+#define Q8_SCALE                    (1.0 / 256.0)
+#define Q14_SCALE                   (1.0 / 16384.0)
+#define RAD_TO_DEG                  57.29577951308232
+
+static const char *TAG = "FCS_BNO08X";
+
+static i2c_master_bus_handle_t i2c_bus_handle = NULL;
+static i2c_master_dev_handle_t bno_dev_handle = NULL;
+static uint8_t shtp_tx_seq[6] = {0};
+
+typedef struct {
+    double heading;
+    double roll;
+    double pitch;
+    bool valid;
+} euler_data_t;
+
+typedef struct {
+    double x;
+    double y;
+    double z;
+    bool valid;
+} accel_data_t;
+
+static euler_data_t latest_euler = {0};
+static accel_data_t latest_accel = {0};
 
 /* --------------------------------------------------------------------------
  * Gestione e inizializzazione bus I2C
  * -------------------------------------------------------------------------- */
 
-// Sonda un indirizzo I2C a 7 bit: ritorna ESP_OK se il dispositivo risponde con ACK
-static esp_err_t i2c_probe_addr(u8 addr) {
-    i2c_cmd_handle_t cmd = i2c_cmd_link_create();
-    if (cmd == NULL) {
-        return ESP_ERR_NO_MEM;
-    }
-
-    i2c_master_start(cmd);
-    i2c_master_write_byte(cmd, (addr << 1) | I2C_MASTER_WRITE, true);
-    i2c_master_stop(cmd);
-
-    esp_err_t err = i2c_master_cmd_begin(
-        I2C_MASTER_NUM,
-        cmd,
-        pdMS_TO_TICKS(I2C_MASTER_TIMEOUT_MS)
-    );
-    i2c_cmd_link_delete(cmd);
-    return err;
-}
-
-// Rileva l'indirizzo del BNO055: 0x28 (ADDR a GND) oppure 0x29 (ADDR a VDD)
-static u8 bno055_detect_addr(void) {
-    if (i2c_probe_addr(BNO055_I2C_ADDR1) == ESP_OK) {
-        return BNO055_I2C_ADDR1;
-    }
-    if (i2c_probe_addr(BNO055_I2C_ADDR2) == ESP_OK) {
-        return BNO055_I2C_ADDR2;
-    }
-    return 0;
-}
-
-// Sblocca il bus I2C se uno slave tiene SDA bassa (es. reset o brownout a meta' transazione)
 static void i2c_bus_recovery(void) {
     gpio_set_direction(I2C_MASTER_SDA_IO, GPIO_MODE_INPUT_OUTPUT_OD);
     gpio_set_direction(I2C_MASTER_SCL_IO, GPIO_MODE_INPUT_OUTPUT_OD);
     gpio_set_level(I2C_MASTER_SDA_IO, 1);
     gpio_set_level(I2C_MASTER_SCL_IO, 1);
-    // Pull-up interni attivi per distinguere uno slave bloccato dall'assenza di pull-up esterni
     gpio_pullup_en(I2C_MASTER_SDA_IO);
     gpio_pullup_en(I2C_MASTER_SCL_IO);
     esp_rom_delay_us(200);
 
     if (gpio_get_level(I2C_MASTER_SDA_IO) == 0) {
         ESP_LOGW(TAG, "SDA tenuta bassa: eseguo bus recovery");
-
-        // 9 impulsi di clock su SCL per far completare il byte allo slave e liberare SDA
         for (int i = 0; i < 9; i++) {
             gpio_set_level(I2C_MASTER_SCL_IO, 0);
             esp_rom_delay_us(5);
             gpio_set_level(I2C_MASTER_SCL_IO, 1);
             esp_rom_delay_us(5);
         }
-
-        // Condizione di STOP manuale (fronte di salita su SDA con SCL alto)
         gpio_set_level(I2C_MASTER_SDA_IO, 0);
         esp_rom_delay_us(5);
         gpio_set_level(I2C_MASTER_SCL_IO, 1);
@@ -145,88 +120,264 @@ static void i2c_bus_recovery(void) {
     gpio_reset_pin(I2C_MASTER_SCL_IO);
 }
 
-// Configura e installa il driver I2C Master
 static esp_err_t i2c_master_init(void) {
     i2c_bus_recovery();
 
-    i2c_config_t conf = {
-        .mode = I2C_MODE_MASTER,
+    i2c_master_bus_config_t bus_config = {
+        .i2c_port = I2C_MASTER_NUM,
         .sda_io_num = I2C_MASTER_SDA_IO,
         .scl_io_num = I2C_MASTER_SCL_IO,
-        .sda_pullup_en = GPIO_PULLUP_ENABLE,
-        .scl_pullup_en = GPIO_PULLUP_ENABLE,
-        .master.clk_speed = I2C_MASTER_FREQ_HZ,
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .glitch_ignore_cnt = 7,
+        .flags.enable_internal_pullup = true,
     };
 
-    esp_err_t err = i2c_param_config(I2C_MASTER_NUM, &conf);
-    if (err != ESP_OK) {
-        return err;
-    }
+    return i2c_new_master_bus(&bus_config, &i2c_bus_handle);
+}
 
-    err = i2c_driver_install(I2C_MASTER_NUM, conf.mode, 0, 0, 0);
-    if (err != ESP_OK) {
-        return err;
+static uint8_t bno08x_detect_addr(void) {
+    if (i2c_master_probe(i2c_bus_handle, BNO08X_I2C_ADDR_DEFAULT, I2C_MASTER_TIMEOUT_MS) == ESP_OK) {
+        return BNO08X_I2C_ADDR_DEFAULT;
     }
-
-    return i2c_set_timeout(I2C_MASTER_NUM, I2C_HW_TIMEOUT_MAX);
+    if (i2c_master_probe(i2c_bus_handle, BNO08X_I2C_ADDR_ALT, I2C_MASTER_TIMEOUT_MS) == ESP_OK) {
+        return BNO08X_I2C_ADDR_ALT;
+    }
+    return 0;
 }
 
 /* --------------------------------------------------------------------------
- * Inizializzazione del sensore BNO055
+ * Livello trasporto SHTP su I2C
  * -------------------------------------------------------------------------- */
 
-static esp_err_t bno055_setup(void) {
-    // Attende il completamento del boot interno prima della prima transazione I2C
-    vTaskDelay(pdMS_TO_TICKS(BNO055_BOOT_DELAY_MS));
+static esp_err_t shtp_send_packet(uint8_t channel, const uint8_t *payload, uint16_t payload_len) {
+    uint16_t total_len = 4 + payload_len;
+    if (total_len > SHTP_MAX_PACKET_LEN || channel >= sizeof(shtp_tx_seq)) {
+        return ESP_ERR_INVALID_ARG;
+    }
 
-    u8 dev_addr = bno055_detect_addr();
+    uint8_t frame[SHTP_MAX_PACKET_LEN];
+    frame[0] = (uint8_t)(total_len & 0xFF);
+    frame[1] = (uint8_t)((total_len >> 8) & 0x7F);
+    frame[2] = channel;
+    frame[3] = shtp_tx_seq[channel]++;
+    if (payload_len > 0) {
+        memcpy(&frame[4], payload, payload_len);
+    }
+
+    return i2c_master_transmit(bno_dev_handle, frame, total_len, I2C_MASTER_TIMEOUT_MS);
+}
+
+// Restituisce: >0 lunghezza pacchetto letto, 0 nessun dato pronto, <0 errore I2C
+static int shtp_read_packet(uint8_t *buf, size_t buf_cap) {
+    if (BNO08X_INT_GPIO != GPIO_NUM_NC && gpio_get_level(BNO08X_INT_GPIO) != 0) {
+        return 0;
+    }
+
+    uint8_t hdr[4] = {0};
+    esp_err_t err = i2c_master_receive(bno_dev_handle, hdr, sizeof(hdr), I2C_MASTER_TIMEOUT_MS);
+    if (err != ESP_OK) {
+        return -1;
+    }
+
+    uint16_t raw_len = (uint16_t)hdr[0] | ((uint16_t)hdr[1] << 8);
+    if (raw_len == 0 || raw_len == 0xFFFF) {
+        return 0;
+    }
+
+    uint16_t pkt_len = raw_len & 0x7FFF;
+    if (pkt_len < 4) {
+        return 0;
+    }
+    if (pkt_len > buf_cap) {
+        ESP_LOGW(TAG, "Pacchetto SHTP troncato (%u > %u)", pkt_len, (unsigned)buf_cap);
+        pkt_len = (uint16_t)buf_cap;
+    }
+
+    // Su BNO08x I2C la lettura riparte dall'inizio del pacchetto corrente (header + cargo)
+    err = i2c_master_receive(bno_dev_handle, buf, pkt_len, I2C_MASTER_TIMEOUT_MS);
+    if (err != ESP_OK) {
+        return -1;
+    }
+
+    return (int)pkt_len;
+}
+
+/* --------------------------------------------------------------------------
+ * Parsing report SH-2 e conversione Quaternione -> Eulero
+ * -------------------------------------------------------------------------- */
+
+static void quat_to_euler(double w, double x, double y, double z, euler_data_t *out) {
+    // Roll (asse X)
+    double sinr_cosp = 2.0 * (w * x + y * z);
+    double cosr_cosp = 1.0 - 2.0 * (x * x + y * y);
+    out->roll = atan2(sinr_cosp, cosr_cosp) * RAD_TO_DEG;
+
+    // Pitch (asse Y) con clamp per evitare NaN dovuti ad arrotondamenti Q14
+    double sinp = 2.0 * (w * y - z * x);
+    if (sinp > 1.0)  sinp = 1.0;
+    if (sinp < -1.0) sinp = -1.0;
+    out->pitch = asin(sinp) * RAD_TO_DEG;
+
+    // Yaw / Heading (asse Z), normalizzato in [0, 360) come sul BNO055
+    double siny_cosp = 2.0 * (w * z + x * y);
+    double cosy_cosp = 1.0 - 2.0 * (y * y + z * z);
+    double yaw = atan2(siny_cosp, cosy_cosp) * RAD_TO_DEG;
+    if (yaw < 0.0) {
+        yaw += 360.0;
+    }
+    out->heading = yaw;
+    out->valid = true;
+}
+
+static void sh2_parse_input_reports(const uint8_t *pkt, int pkt_len) {
+    int idx = 4; // Salta header SHTP (4 byte)
+
+    while (idx < pkt_len) {
+        uint8_t report_id = pkt[idx];
+
+        if (report_id == SH2_REPORT_BASE_TIMESTAMP || report_id == SH2_REPORT_TIMESTAMP_REBASE) {
+            if (idx + 5 > pkt_len) break;
+            idx += 5;
+        } else if (report_id == SH2_SENSOR_ACCELEROMETER) {
+            if (idx + 10 > pkt_len) break;
+            int16_t raw_x = (int16_t)((uint16_t)pkt[idx + 4] | ((uint16_t)pkt[idx + 5] << 8));
+            int16_t raw_y = (int16_t)((uint16_t)pkt[idx + 6] | ((uint16_t)pkt[idx + 7] << 8));
+            int16_t raw_z = (int16_t)((uint16_t)pkt[idx + 8] | ((uint16_t)pkt[idx + 9] << 8));
+
+            latest_accel.x = (double)raw_x * Q8_SCALE;
+            latest_accel.y = (double)raw_y * Q8_SCALE;
+            latest_accel.z = (double)raw_z * Q8_SCALE;
+            latest_accel.valid = true;
+            idx += 10;
+        } else if (report_id == SH2_SENSOR_ROTATION_VECTOR) {
+            if (idx + 14 > pkt_len) break;
+            int16_t raw_i    = (int16_t)((uint16_t)pkt[idx + 4]  | ((uint16_t)pkt[idx + 5] << 8));
+            int16_t raw_j    = (int16_t)((uint16_t)pkt[idx + 6]  | ((uint16_t)pkt[idx + 7] << 8));
+            int16_t raw_k    = (int16_t)((uint16_t)pkt[idx + 8]  | ((uint16_t)pkt[idx + 9] << 8));
+            int16_t raw_real = (int16_t)((uint16_t)pkt[idx + 10] | ((uint16_t)pkt[idx + 11] << 8));
+
+            double qi = (double)raw_i * Q14_SCALE;
+            double qj = (double)raw_j * Q14_SCALE;
+            double qk = (double)raw_k * Q14_SCALE;
+            double qw = (double)raw_real * Q14_SCALE;
+
+            quat_to_euler(qw, qi, qj, qk, &latest_euler);
+            idx += 14;
+        } else {
+            // Report non gestito in questo payload: interrompe la scansione del pacchetto corrente
+            break;
+        }
+    }
+}
+
+static esp_err_t sh2_enable_sensor(uint8_t sensor_id, uint32_t interval_us) {
+    uint8_t cmd[17] = {0};
+    cmd[0] = SH2_REPORT_SET_FEATURE;
+    cmd[1] = sensor_id;
+    // cmd[2] = feature flags (0), cmd[3..4] = change sensitivity (0)
+    cmd[5] = (uint8_t)(interval_us & 0xFF);
+    cmd[6] = (uint8_t)((interval_us >> 8) & 0xFF);
+    cmd[7] = (uint8_t)((interval_us >> 16) & 0xFF);
+    cmd[8] = (uint8_t)((interval_us >> 24) & 0xFF);
+    // cmd[9..16] = batch interval & sensor-specific config (0)
+
+    return shtp_send_packet(SHTP_CH_CONTROL, cmd, sizeof(cmd));
+}
+
+/* --------------------------------------------------------------------------
+ * Inizializzazione del sensore BNO08x
+ * -------------------------------------------------------------------------- */
+
+static esp_err_t bno08x_setup(void) {
+    if (BNO08X_INT_GPIO != GPIO_NUM_NC) {
+        gpio_reset_pin(BNO08X_INT_GPIO);
+        gpio_set_direction(BNO08X_INT_GPIO, GPIO_MODE_INPUT);
+        gpio_pullup_en(BNO08X_INT_GPIO);
+    }
+
+    if (BNO08X_RST_GPIO != GPIO_NUM_NC) {
+        gpio_reset_pin(BNO08X_RST_GPIO);
+        gpio_set_direction(BNO08X_RST_GPIO, GPIO_MODE_OUTPUT);
+        gpio_set_level(BNO08X_RST_GPIO, 0);
+        vTaskDelay(pdMS_TO_TICKS(10));
+        gpio_set_level(BNO08X_RST_GPIO, 1);
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(BNO08X_BOOT_DELAY_MS));
+
+    uint8_t dev_addr = bno08x_detect_addr();
     if (dev_addr == 0) {
-        ESP_LOGE(TAG, "BNO055 non trovato sul bus I2C (SDA=GPIO%d, SCL=GPIO%d)",
-                I2C_MASTER_SDA_IO, I2C_MASTER_SCL_IO);
+        ESP_LOGE(TAG, "BNO08x non trovato sul bus I2C (atteso 0x4A o 0x4B)");
         return ESP_ERR_NOT_FOUND;
     }
 
-    bno_sensor.bus_read = bno055_i2c_read;
-    bno_sensor.bus_write = bno055_i2c_write;
-    bno_sensor.delay_msec = bno055_delay_ms;
-    bno_sensor.dev_addr = dev_addr;
-
-    // Dopo un reset il chip puo' fare ACK sull'indirizzo prima che i registri siano pronti
-    s8 comres = BNO055_ERROR;
-    for (int attempt = 1; attempt <= BNO055_INIT_RETRIES; attempt++) {
-        comres = bno055_init(&bno_sensor);
-        if (comres == BNO055_SUCCESS) {
-            break;
-        }
-        if (attempt < BNO055_INIT_RETRIES) {
-            vTaskDelay(pdMS_TO_TICKS(BNO055_INIT_RETRY_DELAY_MS));
-        }
+    i2c_device_config_t dev_cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = dev_addr,
+        .scl_speed_hz = I2C_MASTER_FREQ_HZ,
+        .scl_wait_us = BNO08X_SCL_WAIT_US,
+    };
+    esp_err_t err = i2c_master_bus_add_device(i2c_bus_handle, &dev_cfg, &bno_dev_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Errore aggiunta dispositivo I2C: %s", esp_err_to_name(err));
+        return err;
     }
 
-    if (comres != BNO055_SUCCESS) {
-        ESP_LOGE(TAG, "Inizializzazione BNO055 fallita (codice %d)", comres);
+    // Soft reset via SHTP Executable Channel (Channel 1)
+    uint8_t reset_cmd = SH2_EXEC_CMD_RESET;
+    if (shtp_send_packet(SHTP_CH_EXECUTABLE, &reset_cmd, 1) != ESP_OK) {
+        ESP_LOGE(TAG, "Invio soft reset BNO08x fallito");
+        return ESP_FAIL;
+    }
+    memset(shtp_tx_seq, 0, sizeof(shtp_tx_seq));
+    vTaskDelay(pdMS_TO_TICKS(300));
+
+    // Svuota eventuali pacchetti di boot (Advertisement / Reset Complete)
+    uint8_t rx_buf[SHTP_MAX_PACKET_LEN];
+    for (int i = 0; i < 10; i++) {
+        if (shtp_read_packet(rx_buf, sizeof(rx_buf)) <= 0) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+
+    // Richiesta Product ID (0xF9) su Channel 2
+    const uint8_t prod_req[2] = {SH2_REPORT_PROD_ID_REQ, 0x00};
+    if (shtp_send_packet(SHTP_CH_CONTROL, prod_req, sizeof(prod_req)) != ESP_OK) {
+        ESP_LOGE(TAG, "Invio Product ID Request fallito");
         return ESP_FAIL;
     }
 
-    if (bno_sensor.chip_id != BNO055_CHIP_ID_VALUE) {
-        ESP_LOGE(TAG, "Chip ID inatteso: 0x%02X (atteso 0x%02X)",
-                 bno_sensor.chip_id, BNO055_CHIP_ID_VALUE);
+    bool got_prod_id = false;
+    for (int attempt = 0; attempt < 25; attempt++) {
+        int len = shtp_read_packet(rx_buf, sizeof(rx_buf));
+        if (len >= 20 && rx_buf[2] == SHTP_CH_CONTROL && rx_buf[4] == SH2_REPORT_PROD_ID_RESP) {
+            uint8_t sw_maj = rx_buf[6];
+            uint8_t sw_min = rx_buf[7];
+            uint32_t sw_part = (uint32_t)rx_buf[8] |
+                               ((uint32_t)rx_buf[9] << 8) |
+                               ((uint32_t)rx_buf[10] << 16) |
+                               ((uint32_t)rx_buf[11] << 24);
+            ESP_LOGI(TAG, "BNO08x pronto (addr 0x%02X, SW v%u.%u, Part %lu)",
+                     dev_addr, sw_maj, sw_min, (unsigned long)sw_part);
+            got_prod_id = true;
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
+    if (!got_prod_id) {
+        ESP_LOGE(TAG, "Nessuna risposta Product ID dal BNO08x");
         return ESP_ERR_INVALID_RESPONSE;
     }
 
-    // Imposta alimentazione normale, unita' accelerometro in m/s^2 e fusione a 9 DOF (NDOF)
-    u8 accel_unit = 0;
-    if (bno055_set_power_mode(BNO055_POWER_MODE_NORMAL) != BNO055_SUCCESS ||
-        bno055_get_accel_unit(&accel_unit) != BNO055_SUCCESS ||
-        (accel_unit != BNO055_ACCEL_UNIT_MSQ &&
-         bno055_set_accel_unit(BNO055_ACCEL_UNIT_MSQ) != BNO055_SUCCESS) ||
-        bno055_set_operation_mode(BNO055_OPERATION_MODE_NDOF) != BNO055_SUCCESS) {
-        ESP_LOGE(TAG, "Configurazione modalita' BNO055 fallita");
+    // Abilita Rotation Vector (0x05) e Accelerometro (0x01) a 100 Hz (10000 us)
+    if (sh2_enable_sensor(SH2_SENSOR_ROTATION_VECTOR, FCS_REPORT_INTERVAL_US) != ESP_OK ||
+        sh2_enable_sensor(SH2_SENSOR_ACCELEROMETER, FCS_REPORT_INTERVAL_US) != ESP_OK) {
+        ESP_LOGE(TAG, "Configurazione report SH-2 fallita");
         return ESP_FAIL;
     }
 
-    ESP_LOGI(TAG, "BNO055 pronto (addr 0x%02X, chip ID 0x%02X, SW rev %d)",
-             dev_addr, bno_sensor.chip_id, bno_sensor.sw_rev_id);
     return ESP_OK;
 }
 
@@ -235,39 +386,44 @@ static esp_err_t bno055_setup(void) {
  * -------------------------------------------------------------------------- */
 
 void app_main(void) {
-    esp_err_t err = i2c_master_init();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Errore inizializzazione I2C Master: %s", esp_err_to_name(err));
+    if (i2c_master_init() != ESP_OK) {
+        ESP_LOGE(TAG, "Errore inizializzazione I2C Master");
         return;
     }
 
-    if (bno055_setup() != ESP_OK) {
+    if (bno08x_setup() != ESP_OK) {
         return;
     }
 
-    // Loop deterministico a 100 Hz per l'acquisizione di angoli di Eulero e accelerazioni (X, Y, Z)
-    struct bno055_euler_t euler_data;
-    struct bno055_accel_t accel_data;
+    uint8_t rx_buf[SHTP_MAX_PACKET_LEN];
     TickType_t last_wake_time = xTaskGetTickCount();
     const TickType_t period = pdMS_TO_TICKS(FCS_LOOP_PERIOD_MS);
 
     while (1) {
-        if (bno055_read_euler_hrp(&euler_data) == BNO055_SUCCESS &&
-            bno055_read_accel_xyz(&accel_data) == BNO055_SUCCESS) {
-            double heading = (double)euler_data.h / BNO055_EULER_LSB_PER_DEG;
-            double roll    = (double)euler_data.r / BNO055_EULER_LSB_PER_DEG;
-            double pitch   = (double)euler_data.p / BNO055_EULER_LSB_PER_DEG;
+        bool updated = false;
 
-            double accel_x = (double)accel_data.x / BNO055_ACCEL_LSB_PER_MSQ;
-            double accel_y = (double)accel_data.y / BNO055_ACCEL_LSB_PER_MSQ;
-            double accel_z = (double)accel_data.z / BNO055_ACCEL_LSB_PER_MSQ;
+        // Svuota tutti i pacchetti disponibili in coda
+        for (int i = 0; i < 8; i++) {
+            int len = shtp_read_packet(rx_buf, sizeof(rx_buf));
+            if (len < 0) {
+                ESP_LOGW(TAG, "Lettura BNO08x fallita (I2C timeout o NACK)");
+                break;
+            }
+            if (len == 0) {
+                break;
+            }
+            if (rx_buf[2] == SHTP_CH_INPUT_NORMAL) {
+                sh2_parse_input_reports(rx_buf, len);
+                updated = true;
+            }
+        }
 
+        if (updated && latest_euler.valid && latest_accel.valid) {
             ESP_LOGI(TAG,
                      "Euler -> Yaw/Heading: %6.2f° | Roll: %6.2f° | Pitch: %6.2f° | "
                      "Accel (m/s²) -> X: %6.2f | Y: %6.2f | Z: %6.2f",
-                     heading, roll, pitch, accel_x, accel_y, accel_z);
-        } else {
-            ESP_LOGW(TAG, "Lettura BNO055 fallita (I2C timeout o NACK)");
+                     latest_euler.heading, latest_euler.roll, latest_euler.pitch,
+                     latest_accel.x, latest_accel.y, latest_accel.z);
         }
 
         vTaskDelayUntil(&last_wake_time, period);

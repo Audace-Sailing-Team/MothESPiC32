@@ -37,7 +37,7 @@ Regole rapide:
     - [x] Ricevitore Python in ascolto su `0.0.0.0:65432` ([UDP/router.py](UDP/router.py))
     - [ ] SSID/password/server IP fuori dal codice (ora hardcoded in `main.c`)
     - [ ] Parsing del payload reale al posto dell'echo (`router.py` rispedisce i byte ricevuti)
-    - [ ] Test di perdita pacchetti e latenza (N inviati vs N ricevuti)
+    - [x] Test di perdita pacchetti e latenza (N inviati vs N ricevuti)
   - Link: [UDP/](UDP), [UDP/platformio.ini](UDP/platformio.ini)
 
 ## Ideazione
