@@ -1,6 +1,7 @@
 // codice per la comunica in UDP con Raspberry Pi
 
 #include <string.h>
+#include <inttypes.h>
 #include <sys/param.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -16,11 +17,31 @@
 #include "lwip/sockets.h"
 #include "lwip/sys.h"
 #include <lwip/netdb.h>
+#include "esp_timer.h"
+#include "esp_random.h"
 
-#define WIFI_SSID      "SSID"
-#define WIFI_PASS      "PWD"
-#define SERVER_IP      "10.206.37.170"  // IP of the machine running router.py
+#define WIFI_SSID      "JoJo Gays - 2.4"
+#define WIFI_PASS      "ImumOccupancy1to0"
+#define SERVER_IP      "192.168.1.2"  // IP of the machine running router.py
 #define SERVER_PORT    65432
+#define SEND_PERIOD_MS 100             // lower it (e.g. 100) to collect loss statistics faster
+
+/*
+ * Datagramma inviato a router.py (little-endian):
+ *   magic:u32 | session:u32 | seq:u32 | tx_us:i64 | corpo JSON
+ * `seq` riparte da 0 ad ogni boot e permette al ricevitore di capire
+ * quanti pacchetti non sono mai arrivati; `session` (casuale) distingue
+ * i riavvii. Senza questi campi la perdita sarebbe invisibile: UDP non
+ * ha numeri di sequenza né ACK come TCP.
+ */
+#define FRAME_MAGIC 0x414F4454u  // "TDOA" in memoria little-endian
+
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint32_t session;
+    uint32_t seq;
+    int64_t  tx_us;
+} frame_header_t;
 
 #define WIFI_CONNECTED_BIT BIT0
 #define WIFI_FAIL_BIT      BIT1
@@ -133,9 +154,54 @@ static bool wifi_init_sta(void)
     return false;
 }
 
+/*
+ * Corpo del datagramma: JSON con i dati aggregati dei tre moduli remoti.
+ * Sono 891 B (911 B col frame header) contro i 38 B del test "Hello":
+ * serve a misurare come viaggia un pacchetto realistico. Il terminatore
+ * NUL non fa parte del JSON, per questo si inviano `sizeof(body) - 1` byte.
+ */
+static const char body[] =
+    "{\n"
+    "        \"timestamp\": \"2026-06-08 17:31:11.701262\",\n"
+    "        \"input_data\": {\n"
+    "            \"rm1/gps/lat\": null,\n"
+    "            \"rm1/last_timestamp\": \"2026-06-08 17:31:11.698321\",\n"
+    "            \"rm1/gps/long\": null,\n"
+    "            \"rm2/gps/lat\": 45.79596083333333,\n"
+    "            \"rm2/last_timestamp\": \"2026-06-08 17:31:11.246102\",\n"
+    "            \"rm2/gps/lon\": 10.835739333333333,\n"
+    "            \"rm2/gps/valid\": \"A\",\n"
+    "            \"rm2/gps/sats\": \"06\",\n"
+    "            \"rm1/imu/ax\": -0.24,\n"
+    "            \"rm1/imu/ay\": 0.88,\n"
+    "            \"rm1/imu/az\": 10.05,\n"
+    "            \"rm1/imu/gx\": 0.0,\n"
+    "            \"rm1/imu/gy\": 0.002181661564992912,\n"
+    "            \"rm1/imu/gz\": 0.0,\n"
+    "            \"rm1/imu/roll\": 0.0,\n"
+    "            \"rm1/imu/pitch\": -1.125,\n"
+    "            \"rm1/imu/yaw\": -5.125,\n"
+    "            \"rm3/env/temp\": 30.4,\n"
+    "            \"rm3/last_timestamp\": \"2026-06-08 17:31:10.953951\",\n"
+    "            \"rm3/env/hum\": 44.4\n"
+    "        }\n"
+    "    }";
+
+/* 1472 B e' il payload massimo che evita la frammentazione IP su Wi-Fi (MTU 1500) */
+#define DATAGRAM_MAX_BODY (1472 - sizeof(frame_header_t))
+_Static_assert(sizeof(body) - 1 <= DATAGRAM_MAX_BODY,
+               "corpo troppo grande: verrebbe frammentato a livello IP");
+
 static void udp_client_task(void *pvParameters)
 {
-    const char *payload = "Hello from ESP32!";
+    uint8_t datagram[sizeof(frame_header_t) + sizeof(body) - 1];
+    uint32_t seq = 0;
+    frame_header_t hdr = {
+        .magic = FRAME_MAGIC,
+        .session = esp_random(),
+        .seq = 0,
+        .tx_us = 0,
+    };
     struct sockaddr_in dest_addr = {
         .sin_addr.s_addr = inet_addr(SERVER_IP),
         .sin_family = AF_INET,
@@ -150,17 +216,29 @@ static void udp_client_task(void *pvParameters)
     }
 
     ESP_LOGI(TAG, "Socket created, sending to %s:%d", SERVER_IP, SERVER_PORT);
+    ESP_LOGI(TAG, "Session 0x%08" PRIx32 ", period %d ms", hdr.session, SEND_PERIOD_MS);
 
     while (1) {
-        int err = sendto(sock, payload, strlen(payload), 0,
+        hdr.seq = seq;
+        hdr.tx_us = esp_timer_get_time();
+        memcpy(datagram, &hdr, sizeof(hdr));
+        memcpy(datagram + sizeof(hdr), body, sizeof(body) - 1);
+
+        int err = sendto(sock, datagram, sizeof(datagram), 0,
                          (struct sockaddr *)&dest_addr, sizeof(dest_addr));
         if (err < 0) {
-            ESP_LOGE(TAG, "Error occurred during sending: errno %d", errno);
+            ESP_LOGE(TAG, "Send failed (seq %" PRIu32 "): errno %d", seq, errno);
+        } else if (err != (int)sizeof(datagram)) {
+            ESP_LOGW(TAG, "Short send (seq %" PRIu32 "): %d/%u bytes",
+                     seq, err, (unsigned)sizeof(datagram));
         } else {
-            ESP_LOGI(TAG, "Message sent: %s", payload);
+            ESP_LOGI(TAG, "Sent seq=%" PRIu32 " (%u B datagram, %u B body, t=%lld us)",
+                     seq, (unsigned)sizeof(datagram), (unsigned)(sizeof(body) - 1),
+                     (long long)hdr.tx_us);
         }
 
-        vTaskDelay(pdMS_TO_TICKS(2000));
+        seq++;
+        vTaskDelay(pdMS_TO_TICKS(SEND_PERIOD_MS));
     }
 
     close(sock);
