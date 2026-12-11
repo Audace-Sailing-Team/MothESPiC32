@@ -33,7 +33,7 @@ static const char *TAG = "MOTH_MAIN";
 
 #define I2C_MASTER_FREQ_HZ          25000
 #define I2C_MASTER_TIMEOUT_MS       100
-#define BNO08X_SCL_WAIT_US          131007  // Tollera il clock stretching del BNO08x (20 ms)
+#define BNO08X_SCL_WAIT_US          13107  // Tollera il clock stretching del BNO08x (20 ms)
 
 #define BNO08X_I2C_ADDR_DEFAULT     0x4A    // DI/SA0 a GND
 #define BNO08X_I2C_ADDR_ALT         0x4B    // DI/SA0 a VDD
