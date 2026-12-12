@@ -24,14 +24,16 @@ Per separare i due casi:
     Linux: nstat -az | grep -i udp     (UdpInErrors / RcvbufErrors)
     macOS: netstat -su                 ("dropped due to full socket buffers")
 
-Il corpo puo' essere grande (il firmware invia un JSON di ~900 B invece dei
-18 B del test "Hello"). Per questo il riepilogo riporta anche la dimensione
-dei datagrammi e, se il corpo sembra JSON, ne verifica la validita': un
-pacchetto troncato o corrotto non parsea e finisce nel contatore `json err`.
+Il corpo e' un JSON serializzato dalla struttura `telemetry_data_t`
+(definita in `core/src/main.c`: misure ultrasuoni, IMU e oggetto `gps`).
+Il riepilogo riporta la dimensione dei datagrammi e verifica sia la sintassi
+JSON sia lo schema dei campi attesi: un pacchetto troncato, corrotto o con
+campi mancanti/errati finisce nel contatore `payload err`.
 '''
 
 import argparse
 import json
+import math
 import signal
 import socket
 import struct
@@ -49,6 +51,126 @@ DEFAULT_INTERVAL = 2.0  # periodo di invio atteso (SEND_PERIOD_MS), in secondi
 TICK = 0.5              # timeout del socket, per stampare i riepiloghi anche in silenzio
 SEQ_HISTORY = 4096      # quanti seq recenti ricordare per duplicati e riordini
 MAX_SESSIONS = 8        # sessioni tenute in memoria (ogni riavvio dell'ESP32 ne crea una)
+
+TELEMETRY_FLOAT_FIELDS = (
+    "dist_mm",
+    "heading",
+    "roll",
+    "pitch",
+    "accel_x",
+    "accel_y",
+    "accel_z",
+)
+TELEMETRY_BOOL_FIELDS = ("us_valid", "imu_valid", "accel_valid")
+GPS_FLOAT_FIELDS = ("latitude", "longitude", "speed_kmh", "altitude_m")
+GPS_INT_FIELDS = (
+    "satellites",
+    "fix_quality",
+    "day",
+    "month",
+    "year",
+    "hour",
+    "min",
+    "sec",
+)
+
+
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"costante JSON non ammessa: {token}")
+
+
+def _is_json_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_json_number_or_null(value) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(value)
+
+
+def _validate_dict_fields(
+    obj: dict,
+    bool_fields: tuple[str, ...],
+    float_fields: tuple[str, ...],
+    int_fields: tuple[str, ...],
+    prefix: str = "",
+) -> str | None:
+    for key in bool_fields:
+        if key not in obj:
+            return f"campo mancante: {prefix}{key}"
+        if not isinstance(obj[key], bool):
+            return f"tipo non valido per {prefix}{key} (atteso bool)"
+    for key in float_fields:
+        if key not in obj:
+            return f"campo mancante: {prefix}{key}"
+        if not _is_json_number_or_null(obj[key]):
+            return f"tipo non valido per {prefix}{key} (atteso numero o null)"
+    for key in int_fields:
+        if key not in obj:
+            return f"campo mancante: {prefix}{key}"
+        if not _is_json_int(obj[key]):
+            return f"tipo non valido per {prefix}{key} (atteso int)"
+    return None
+
+
+def parse_telemetry(body: bytes) -> tuple[dict | None, str | None]:
+    """Decodifica e valida il payload JSON telemetry_data_t."""
+    try:
+        payload = json.loads(body.decode("utf-8"), parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, ValueError) as exc:
+        return None, f"JSON non valido ({exc})"
+
+    if not isinstance(payload, dict):
+        return None, "payload JSON non oggetto"
+
+    err = _validate_dict_fields(
+        payload,
+        bool_fields=TELEMETRY_BOOL_FIELDS,
+        float_fields=TELEMETRY_FLOAT_FIELDS,
+        int_fields=(),
+    )
+    if err is not None:
+        return None, err
+
+    gps = payload.get("gps")
+    if not isinstance(gps, dict):
+        return None, "campo gps mancante o non oggetto"
+
+    err = _validate_dict_fields(
+        gps,
+        bool_fields=("valid",),
+        float_fields=GPS_FLOAT_FIELDS,
+        int_fields=GPS_INT_FIELDS,
+        prefix="gps.",
+    )
+    if err is not None:
+        return None, err
+
+    return payload, None
+
+
+def _fmt_num(value, spec: str) -> str:
+    return "null" if value is None else format(value, spec)
+
+
+def format_telemetry(t: dict) -> str:
+    gps = t["gps"]
+    us_state = "OK" if t["us_valid"] else "NO_ECHO"
+    imu_state = "OK" if t["imu_valid"] else "ERR"
+    acc_state = "OK" if t["accel_valid"] else "ERR"
+    gps_state = "FIX" if gps["valid"] else "WAIT"
+    return (
+        f"US:{_fmt_num(t['dist_mm'], '.1f')}mm({us_state})"
+        f" | IMU({imu_state}) H:{_fmt_num(t['heading'], '.1f')}"
+        f" R:{_fmt_num(t['roll'], '.1f')} P:{_fmt_num(t['pitch'], '.1f')}"
+        f" | ACC({acc_state}) {_fmt_num(t['accel_x'], '.2f')},"
+        f"{_fmt_num(t['accel_y'], '.2f')},{_fmt_num(t['accel_z'], '.2f')}"
+        f" | GPS:{gps_state}(sat:{gps['satellites']})"
+        f" {_fmt_num(gps['latitude'], '.6f')},{_fmt_num(gps['longitude'], '.6f')}"
+    )
 
 
 @dataclass
@@ -70,6 +192,8 @@ class SessionStats:
     min_interval: float = None
     max_interval: float = None
     stalled: bool = False
+    last_telemetry: dict = None
+    last_payload_error: str = None
 
     @property
     def expected(self) -> int:
@@ -85,7 +209,7 @@ class SessionStats:
     def loss_pct(self) -> float:
         return 100.0 * self.lost / self.expected if self.expected else 0.0
 
-    def observe(self, seq: int, nbytes: int, body: bytes, now: float) -> tuple[str, bool]:
+    def observe(self, seq: int, nbytes: int, body: bytes, now: float) -> tuple[str, dict | None, str | None]:
         self.bytes_received += nbytes
         self.min_size = nbytes if self.min_size is None else min(self.min_size, nbytes)
         self.max_size = nbytes if self.max_size is None else max(self.max_size, nbytes)
@@ -100,11 +224,14 @@ class SessionStats:
 
         if duplicate:
             self.duplicates += 1
-            return "duplicato", True
+            return "duplicato", None, None
 
-        json_ok = self._check_payload_json(body)
-        if not json_ok:
+        telemetry, payload_err = parse_telemetry(body)
+        if payload_err is not None:
             self.payload_errors += 1
+            self.last_payload_error = payload_err
+        else:
+            self.last_telemetry = telemetry
 
         self.last_unique = now
         self.seen.add(seq)
@@ -120,18 +247,7 @@ class SessionStats:
             # limita la memoria: i duplicati piu' vecchi della finestra non sono piu' rilevabili
             cutoff = self.highest_seq - SEQ_HISTORY
             self.seen = {s for s in self.seen if s > cutoff}
-        return outcome, json_ok
-
-    @staticmethod
-    def _check_payload_json(body: bytes) -> bool:
-        """Valida i corpi che sembrano JSON: un datagramma troncato non parsea."""
-        if not body.lstrip().startswith((b"{", b"[")):
-            return True  # corpo non JSON (es. "Hello from ESP32!"): niente da validare
-        try:
-            json.loads(body)
-        except (ValueError, UnicodeDecodeError):
-            return False
-        return True
+        return outcome, telemetry, payload_err
 
     def report(self) -> str:
         age = time.monotonic() - self.last_arrival
@@ -146,7 +262,7 @@ class SessionStats:
         return (f"session 0x{self.session:08x}: {self.received}/{self.expected} ricevuti"
                 f" | persi {self.lost} ({self.loss_pct:.2f}%)"
                 f" | dup {self.duplicates} | riordino {self.reordered}"
-                f" | {size} | json err {self.payload_errors}"
+                f" | {size} | payload err {self.payload_errors}"
                 f" | intervallo {interval}"
                 f" | ultimo seq {self.highest_seq} ({age:.1f}s fa)")
 
@@ -243,13 +359,18 @@ def main(argv=None) -> None:
                             del sessions[oldest.session]
                         log(f"nuova sessione 0x{session:08x} da {addr[0]}")
                     active = stats
-                    outcome, json_ok = stats.observe(seq, len(data), body, now)
+                    outcome, telemetry, payload_err = stats.observe(seq, len(data), body, now)
                     if not args.quiet:
                         interval = f"{stats.last_interval * 1000:.0f} ms" if stats.last_interval else "-"
-                        flag = "" if json_ok else "  !! JSON non valido"
+                        if payload_err is not None:
+                            detail = f"  !! {payload_err}"
+                        elif telemetry is not None:
+                            detail = f"  | {format_telemetry(telemetry)}"
+                        else:
+                            detail = ""
                         log(f"seq={seq:<7} {outcome:<9} {len(data):>4} B (body {len(body):>4})"
                             f" {interval:>9}  persi {stats.lost}/{stats.expected}"
-                            f" ({stats.loss_pct:.2f}%){flag}")
+                            f" ({stats.loss_pct:.2f}%){detail}")
 
                 if not args.no_echo:
                     s.sendto(data, addr)
