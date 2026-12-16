@@ -1,0 +1,10 @@
+version: "1.0.0"
+description: "BNO055 IMU sensor driver with UART support for ESP32"
+url: "https://github.com/boschsensortec/BNO055_SensorAPI"
+targets:
+  - esp32
+  - esp32s2
+  - esp32s3
+  - esp32c3
+dependencies:
+  idf: ">=4.4"
