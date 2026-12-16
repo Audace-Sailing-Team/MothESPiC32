@@ -6,7 +6,7 @@
 #include <string.h>
 
 #include "driver/gpio.h"
-#include "driver/i2c_master.h"
+#include "driver/i2c.h"
 #include "driver/uart.h"
 #include "esp_err.h"
 #include "esp_log.h"
@@ -31,14 +31,14 @@ static const char *TAG = "MOTH_MAIN";
 #define BNO08X_RST_GPIO             GPIO_NUM_NC
 #define BNO08X_INT_GPIO             GPIO_NUM_NC
 
-#define I2C_MASTER_FREQ_HZ          25000
+#define I2C_MASTER_FREQ_HZ          50000
 #define I2C_MASTER_TIMEOUT_MS       100
-#define BNO08X_SCL_WAIT_US          13107  // Tollera il clock stretching del BNO08x (20 ms)
+#define BNO08X_SCL_WAIT_US          20000   // Tollera il clock stretching del BNO08x (20 ms)
 
 #define BNO08X_I2C_ADDR_DEFAULT     0x4A    // DI/SA0 a GND
 #define BNO08X_I2C_ADDR_ALT         0x4B    // DI/SA0 a VDD
 
-#define BNO08X_BOOT_DELAY_MS        300
+#define BNO08X_BOOT_DELAY_MS        800
 #define FCS_LOOP_PERIOD_MS          10      // 10 ms = 100 Hz
 #define FCS_REPORT_INTERVAL_US      (FCS_LOOP_PERIOD_MS * 1000U)
 
@@ -128,8 +128,8 @@ typedef struct {
 static telemetry_data_t shared_data = {0};
 static SemaphoreHandle_t data_mutex = NULL;
 
-static i2c_master_bus_handle_t i2c_bus_handle = NULL;
-static i2c_master_dev_handle_t bno_dev_handle = NULL;
+static uint8_t bno_dev_addr = 0;
+static bool i2c_driver_installed = false;
 static uint8_t shtp_tx_seq[6] = {0};
 static bool imu_ready = false;
 
@@ -174,24 +174,53 @@ static esp_err_t i2c_master_init(void)
 {
     i2c_bus_recovery();
 
-    i2c_master_bus_config_t bus_config = {
-        .i2c_port = I2C_MASTER_NUM,
+    i2c_config_t conf = {
+        .mode = I2C_MODE_MASTER,
         .sda_io_num = I2C_MASTER_SDA_IO,
         .scl_io_num = I2C_MASTER_SCL_IO,
-        .clk_source = I2C_CLK_SRC_DEFAULT,
-        .glitch_ignore_cnt = 7,
-        .flags.enable_internal_pullup = true,
+        .sda_pullup_en = GPIO_PULLUP_ENABLE,
+        .scl_pullup_en = GPIO_PULLUP_ENABLE,
+        .master.clk_speed = I2C_MASTER_FREQ_HZ,
     };
 
-    return i2c_new_master_bus(&bus_config, &i2c_bus_handle);
+    esp_err_t err = i2c_param_config(I2C_MASTER_NUM, &conf);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    err = i2c_driver_install(I2C_MASTER_NUM, conf.mode, 0, 0, 0);
+    if (err != ESP_OK) {
+        return err;
+    }
+    i2c_driver_installed = true;
+
+    // Tollera il clock stretching del BNO08x (in ESP-IDF 5.1 il timeout e' in cicli APB a 80 MHz, max 20 bit)
+    uint32_t tout_cycles = (uint32_t)BNO08X_SCL_WAIT_US * 80U;
+    if (tout_cycles > 0xFFFFFU) {
+        tout_cycles = 0xFFFFFU;
+    }
+    i2c_set_timeout(I2C_MASTER_NUM, (int)tout_cycles);
+
+    return ESP_OK;
+}
+
+static esp_err_t i2c_probe_addr(uint8_t addr)
+{
+    i2c_cmd_handle_t cmd = i2c_cmd_link_create();
+    i2c_master_start(cmd);
+    i2c_master_write_byte(cmd, (uint8_t)((addr << 1) | I2C_MASTER_WRITE), true);
+    i2c_master_stop(cmd);
+    esp_err_t err = i2c_master_cmd_begin(I2C_MASTER_NUM, cmd, pdMS_TO_TICKS(I2C_MASTER_TIMEOUT_MS));
+    i2c_cmd_link_delete(cmd);
+    return err;
 }
 
 static uint8_t bno08x_detect_addr(void)
 {
-    if (i2c_master_probe(i2c_bus_handle, BNO08X_I2C_ADDR_DEFAULT, I2C_MASTER_TIMEOUT_MS) == ESP_OK) {
+    if (i2c_probe_addr(BNO08X_I2C_ADDR_DEFAULT) == ESP_OK) {
         return BNO08X_I2C_ADDR_DEFAULT;
     }
-    if (i2c_master_probe(i2c_bus_handle, BNO08X_I2C_ADDR_ALT, I2C_MASTER_TIMEOUT_MS) == ESP_OK) {
+    if (i2c_probe_addr(BNO08X_I2C_ADDR_ALT) == ESP_OK) {
         return BNO08X_I2C_ADDR_ALT;
     }
     return 0;
@@ -217,7 +246,13 @@ static esp_err_t shtp_send_packet(uint8_t channel, const uint8_t *payload, uint1
         memcpy(&frame[4], payload, payload_len);
     }
 
-    return i2c_master_transmit(bno_dev_handle, frame, total_len, I2C_MASTER_TIMEOUT_MS);
+    return i2c_master_write_to_device(
+        I2C_MASTER_NUM,
+        bno_dev_addr,
+        frame,
+        total_len,
+        pdMS_TO_TICKS(I2C_MASTER_TIMEOUT_MS)
+    );
 }
 
 // Restituisce: >0 lunghezza pacchetto letto, 0 nessun dato pronto, <0 errore I2C
@@ -228,7 +263,13 @@ static int shtp_read_packet(uint8_t *buf, size_t buf_cap)
     }
 
     uint8_t hdr[4] = {0};
-    esp_err_t err = i2c_master_receive(bno_dev_handle, hdr, sizeof(hdr), I2C_MASTER_TIMEOUT_MS);
+    esp_err_t err = i2c_master_read_from_device(
+        I2C_MASTER_NUM,
+        bno_dev_addr,
+        hdr,
+        sizeof(hdr),
+        pdMS_TO_TICKS(I2C_MASTER_TIMEOUT_MS)
+    );
     if (err != ESP_OK) {
         return -1;
     }
@@ -248,7 +289,13 @@ static int shtp_read_packet(uint8_t *buf, size_t buf_cap)
     }
 
     // Su BNO08x I2C la lettura riparte dall'inizio del pacchetto corrente (header + cargo)
-    err = i2c_master_receive(bno_dev_handle, buf, pkt_len, I2C_MASTER_TIMEOUT_MS);
+    err = i2c_master_read_from_device(
+        I2C_MASTER_NUM,
+        bno_dev_addr,
+        buf,
+        pkt_len,
+        pdMS_TO_TICKS(I2C_MASTER_TIMEOUT_MS)
+    );
     if (err != ESP_OK) {
         return -1;
     }
@@ -344,11 +391,7 @@ static esp_err_t sh2_enable_sensor(uint8_t sensor_id, uint32_t interval_us)
 
 static esp_err_t bno08x_setup(void)
 {
-    if (bno_dev_handle != NULL) {
-        i2c_master_bus_rm_device(bno_dev_handle);
-        bno_dev_handle = NULL;
-    }
-
+    bno_dev_addr = 0;
     latest_euler.valid = false;
     latest_accel.valid = false;
     memset(shtp_tx_seq, 0, sizeof(shtp_tx_seq));
@@ -374,25 +417,13 @@ static esp_err_t bno08x_setup(void)
         ESP_LOGE(TAG, "BNO08x non trovato sul bus I2C (atteso 0x4A o 0x4B)");
         return ESP_ERR_NOT_FOUND;
     }
-
-    i2c_device_config_t dev_cfg = {
-        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
-        .device_address = dev_addr,
-        .scl_speed_hz = I2C_MASTER_FREQ_HZ,
-        .scl_wait_us = BNO08X_SCL_WAIT_US,
-    };
-    esp_err_t err = i2c_master_bus_add_device(i2c_bus_handle, &dev_cfg, &bno_dev_handle);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Errore aggiunta dispositivo I2C: %s", esp_err_to_name(err));
-        return err;
-    }
+    bno_dev_addr = dev_addr;
 
     // Soft reset via SHTP Executable Channel (Channel 1)
     uint8_t reset_cmd = SH2_EXEC_CMD_RESET;
     if (shtp_send_packet(SHTP_CH_EXECUTABLE, &reset_cmd, 1) != ESP_OK) {
         ESP_LOGE(TAG, "Invio soft reset BNO08x fallito");
-        i2c_master_bus_rm_device(bno_dev_handle);
-        bno_dev_handle = NULL;
+        bno_dev_addr = 0;
         return ESP_FAIL;
     }
     memset(shtp_tx_seq, 0, sizeof(shtp_tx_seq));
@@ -411,8 +442,7 @@ static esp_err_t bno08x_setup(void)
     const uint8_t prod_req[2] = {SH2_REPORT_PROD_ID_REQ, 0x00};
     if (shtp_send_packet(SHTP_CH_CONTROL, prod_req, sizeof(prod_req)) != ESP_OK) {
         ESP_LOGE(TAG, "Invio Product ID Request fallito");
-        i2c_master_bus_rm_device(bno_dev_handle);
-        bno_dev_handle = NULL;
+        bno_dev_addr = 0;
         return ESP_FAIL;
     }
 
@@ -436,24 +466,21 @@ static esp_err_t bno08x_setup(void)
 
     if (!got_prod_id) {
         ESP_LOGE(TAG, "Nessuna risposta Product ID dal BNO08x");
-        i2c_master_bus_rm_device(bno_dev_handle);
-        bno_dev_handle = NULL;
+        bno_dev_addr = 0;
         return ESP_ERR_INVALID_RESPONSE;
     }
 
     // Abilita Rotation Vector (0x05) e Accelerometro (0x01) a 100 Hz (10000 us)
     if (sh2_enable_sensor(SH2_SENSOR_ROTATION_VECTOR, FCS_REPORT_INTERVAL_US) != ESP_OK) {
         ESP_LOGE(TAG, "Abilitazione Rotation Vector SH-2 fallita");
-        i2c_master_bus_rm_device(bno_dev_handle);
-        bno_dev_handle = NULL;
+        bno_dev_addr = 0;
         return ESP_FAIL;
     }
     vTaskDelay(pdMS_TO_TICKS(10));
 
     if (sh2_enable_sensor(SH2_SENSOR_ACCELEROMETER, FCS_REPORT_INTERVAL_US) != ESP_OK) {
         ESP_LOGE(TAG, "Abilitazione Accelerometro SH-2 fallita");
-        i2c_master_bus_rm_device(bno_dev_handle);
-        bno_dev_handle = NULL;
+        bno_dev_addr = 0;
         return ESP_FAIL;
     }
 
@@ -462,13 +489,10 @@ static esp_err_t bno08x_setup(void)
 
 static void bno08x_recover_bus_and_setup(void)
 {
-    if (bno_dev_handle != NULL) {
-        i2c_master_bus_rm_device(bno_dev_handle);
-        bno_dev_handle = NULL;
-    }
-    if (i2c_bus_handle != NULL) {
-        i2c_del_master_bus(i2c_bus_handle);
-        i2c_bus_handle = NULL;
+    bno_dev_addr = 0;
+    if (i2c_driver_installed) {
+        i2c_driver_delete(I2C_MASTER_NUM);
+        i2c_driver_installed = false;
     }
 
     if (i2c_master_init() != ESP_OK) {
