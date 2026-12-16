@@ -25,9 +25,9 @@
 #include "esp_timer.h"
 #include "esp_random.h"
 
-#define WIFI_SSID      ""
-#define WIFI_PASS      ""
-#define SERVER_IP      ""  // IP of the machine running router.py
+#define WIFI_SSID      "SSID"
+#define WIFI_PASS      "PASSWORD"
+#define SERVER_IP      "IP SERVER"  // IP of the machine running router.py
 #define SERVER_PORT    65432
 #define SEND_PERIOD_MS 100             // lower it (e.g. 100) to collect loss statistics faster
 
