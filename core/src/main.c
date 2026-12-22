@@ -1,4 +1,7 @@
+#include <errno.h>
+#include <inttypes.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -9,11 +12,23 @@
 #include "driver/i2c.h"
 #include "driver/uart.h"
 #include "esp_err.h"
+#include "esp_event.h"
 #include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_random.h"
 #include "esp_rom_sys.h"
+#include "esp_system.h"
+#include "esp_timer.h"
+#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "lwip/err.h"
+#include "lwip/netdb.h"
+#include "lwip/sockets.h"
+#include "lwip/sys.h"
+#include "nvs_flash.h"
 
 #include "us_acquisition.h"
 
@@ -42,7 +57,7 @@ static const char *TAG = "MOTH_MAIN";
 #define FCS_LOOP_PERIOD_MS          10      // 10 ms = 100 Hz
 #define FCS_REPORT_INTERVAL_US      (FCS_LOOP_PERIOD_MS * 1000U)
 
-#define IMU_STALE_TIMEOUT_MS        500
+#define IMU_STALE_TIMEOUT_MS        1000
 #define IMU_REINIT_TIMEOUT_MS       2000
 #define IMU_REINIT_COOLDOWN_MS      3000
 
@@ -51,6 +66,23 @@ static const char *TAG = "MOTH_MAIN";
 #define GPS_TX_PIN                  (17)
 #define GPS_RX_PIN                  (16)
 #define GPS_BUF_SIZE                (1024)
+
+/* Wi-Fi e UDP (trasmissione telemetria verso router.py) */
+#define WIFI_SSID                   "SSID"
+#define WIFI_PASS                   "PASSWORD"
+#define SERVER_IP                   "IP SERVER"  // IP della macchina che esegue router.py
+#define SERVER_PORT                 65432
+#define UDP_SEND_PERIOD_MS          100
+
+#define WIFI_CONNECTED_BIT          BIT0
+#define WIFI_FAIL_BIT               BIT1
+#define WIFI_MAX_RETRY              5
+
+/*
+ * Datagramma inviato a router.py (little-endian):
+ *   magic:u32 | session:u32 | seq:u32 | tx_us:i64 | corpo JSON
+ */
+#define FRAME_MAGIC                 0x414F4454u  // "TDOA" in memoria little-endian
 
 /* =========================================================================
  * COSTANTI PROTOCOLLO SHTP / SH-2 (BNO08x)
@@ -125,8 +157,29 @@ typedef struct {
     gps_data_t gps;
 } telemetry_data_t;
 
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint32_t session;
+    uint32_t seq;
+    int64_t  tx_us;
+} frame_header_t;
+
+/* 1472 B e' il payload massimo che evita la frammentazione IP su Wi-Fi (MTU 1500) */
+#define DATAGRAM_MAX_BODY           (1472 - sizeof(frame_header_t))
+
+typedef struct {
+    char *buf;
+    size_t cap;
+    size_t pos;
+    bool need_comma;
+    bool error;
+} json_writer_t;
+
 static telemetry_data_t shared_data = {0};
 static SemaphoreHandle_t data_mutex = NULL;
+
+static EventGroupHandle_t s_wifi_event_group = NULL;
+static int s_retry_num = 0;
 
 static uint8_t bno_dev_addr = 0;
 static bool i2c_driver_installed = false;
@@ -823,11 +876,314 @@ static void task_gps_core0(void *arg)
 }
 
 /* =========================================================================
+ * CONNESSIONE WI-FI E SERIALIZZAZIONE JSON / UDP
+ * ========================================================================= */
+
+static void wifi_event_handler(void *arg, esp_event_base_t event_base,
+                               int32_t event_id, void *event_data)
+{
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
+        esp_wifi_connect();
+    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        wifi_event_sta_disconnected_t *disconn = (wifi_event_sta_disconnected_t *)event_data;
+        ESP_LOGW(TAG, "Wi-Fi disconnesso (reason: %d)", disconn->reason);
+        if (s_retry_num < WIFI_MAX_RETRY) {
+            esp_wifi_connect();
+            s_retry_num++;
+            ESP_LOGI(TAG, "Nuovo tentativo connessione Wi-Fi (%d/%d)...", s_retry_num, WIFI_MAX_RETRY);
+        } else {
+            xEventGroupSetBits(s_wifi_event_group, WIFI_FAIL_BIT);
+        }
+    } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
+        ESP_LOGI(TAG, "IP ottenuto: " IPSTR, IP2STR(&event->ip_info.ip));
+        s_retry_num = 0;
+        xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+    }
+}
+
+static void wifi_scan_and_log(void)
+{
+    wifi_scan_config_t scan_cfg = { .show_hidden = true };
+    if (esp_wifi_scan_start(&scan_cfg, true) != ESP_OK) {
+        ESP_LOGE(TAG, "Scansione Wi-Fi fallita");
+        return;
+    }
+    uint16_t ap_count = 0;
+    esp_wifi_scan_get_ap_num(&ap_count);
+    wifi_ap_record_t *ap_list = calloc(ap_count, sizeof(wifi_ap_record_t));
+    if (!ap_list) {
+        return;
+    }
+    if (esp_wifi_scan_get_ap_records(&ap_count, ap_list) == ESP_OK) {
+        ESP_LOGI(TAG, "Reti 2.4 GHz visibili (%u):", ap_count);
+        for (uint16_t i = 0; i < ap_count; i++) {
+            ESP_LOGI(TAG, "  [%2d] SSID: '%s' | ch: %d | rssi: %d | auth: %d",
+                     i + 1, (char *)ap_list[i].ssid, ap_list[i].primary,
+                     ap_list[i].rssi, ap_list[i].authmode);
+        }
+    }
+    free(ap_list);
+}
+
+static bool wifi_init_sta(void)
+{
+    s_wifi_event_group = xEventGroupCreate();
+
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    esp_netif_create_default_wifi_sta();
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(
+        WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(
+        IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, NULL));
+
+    wifi_config_t wifi_config = {
+        .sta = {
+            .ssid = WIFI_SSID,
+            .password = WIFI_PASS,
+            .threshold.authmode = WIFI_AUTH_OPEN,
+            .pmf_cfg = {
+                .capable = true,
+                .required = false,
+            },
+        },
+    };
+    wifi_country_t country = {
+        .cc = "IT",
+        .schan = 1,
+        .nchan = 13,
+        .policy = WIFI_COUNTRY_POLICY_MANUAL,
+    };
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_country(&country));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+    ESP_ERROR_CHECK(esp_wifi_start());
+
+    EventBits_t bits = xEventGroupWaitBits(
+        s_wifi_event_group,
+        WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
+        pdFALSE,
+        pdFALSE,
+        portMAX_DELAY);
+
+    if (bits & WIFI_CONNECTED_BIT) {
+        ESP_LOGI(TAG, "Connesso alla rete Wi-Fi SSID: %s", WIFI_SSID);
+        return true;
+    }
+
+    ESP_LOGE(TAG, "Connessione fallita alla rete Wi-Fi SSID: %s", WIFI_SSID);
+    wifi_scan_and_log();
+    return false;
+}
+
+__attribute__((format(printf, 2, 3)))
+static void jw_appendf(json_writer_t *jw, const char *fmt, ...)
+{
+    if (jw->error || jw->pos >= jw->cap) {
+        jw->error = true;
+        return;
+    }
+
+    va_list args;
+    va_start(args, fmt);
+    int n = vsnprintf(jw->buf + jw->pos, jw->cap - jw->pos, fmt, args);
+    va_end(args);
+
+    if (n < 0 || (size_t)n >= (jw->cap - jw->pos)) {
+        jw->error = true;
+        return;
+    }
+    jw->pos += (size_t)n;
+}
+
+static void jw_begin_obj(json_writer_t *jw, const char *key)
+{
+    if (jw->need_comma) {
+        jw_appendf(jw, ",");
+    }
+    if (key != NULL) {
+        jw_appendf(jw, "\"%s\":{", key);
+    } else {
+        jw_appendf(jw, "{");
+    }
+    jw->need_comma = false;
+}
+
+static void jw_end_obj(json_writer_t *jw)
+{
+    jw_appendf(jw, "}");
+    jw->need_comma = true;
+}
+
+static void jw_key(json_writer_t *jw, const char *key)
+{
+    if (jw->need_comma) {
+        jw_appendf(jw, ",");
+    }
+    jw_appendf(jw, "\"%s\":", key);
+    jw->need_comma = true;
+}
+
+static void jw_float(json_writer_t *jw, const char *key, int decimals, float val)
+{
+    jw_key(jw, key);
+    if (isfinite(val)) {
+        jw_appendf(jw, "%.*f", decimals, (double)val);
+    } else {
+        jw_appendf(jw, "null");
+    }
+}
+
+static void jw_bool(json_writer_t *jw, const char *key, bool val)
+{
+    jw_key(jw, key);
+    jw_appendf(jw, "%s", val ? "true" : "false");
+}
+
+static void jw_int(json_writer_t *jw, const char *key, int val)
+{
+    jw_key(jw, key);
+    jw_appendf(jw, "%d", val);
+}
+
+/*
+ * Serializza telemetry_data_t in JSON compatto (senza terminatore NUL nel payload).
+ * Ritorna la lunghezza del JSON in byte (> 0), oppure -1 in caso di overflow/errore.
+ */
+static int telemetry_to_json(const telemetry_data_t *t, char *buf, size_t cap)
+{
+    if (t == NULL || buf == NULL) {
+        return -1;
+    }
+
+    json_writer_t jw = { .buf = buf, .cap = cap };
+
+    jw_begin_obj(&jw, NULL);
+    jw_float(&jw, "dist_mm", 1, t->dist_mm);
+    jw_bool(&jw, "us_valid", t->us_valid);
+    jw_float(&jw, "heading", 2, t->heading);
+    jw_float(&jw, "roll", 2, t->roll);
+    jw_float(&jw, "pitch", 2, t->pitch);
+    jw_bool(&jw, "imu_valid", t->imu_valid);
+    jw_float(&jw, "accel_x", 2, t->accel_x);
+    jw_float(&jw, "accel_y", 2, t->accel_y);
+    jw_float(&jw, "accel_z", 2, t->accel_z);
+    jw_bool(&jw, "accel_valid", t->accel_valid);
+
+    jw_begin_obj(&jw, "gps");
+    jw_bool(&jw, "valid", t->gps.valid);
+    jw_float(&jw, "latitude", 6, t->gps.latitude);
+    jw_float(&jw, "longitude", 6, t->gps.longitude);
+    jw_float(&jw, "speed_kmh", 2, t->gps.speed_kmh);
+    jw_float(&jw, "altitude_m", 1, t->gps.altitude_m);
+    jw_int(&jw, "satellites", t->gps.satellites);
+    jw_int(&jw, "fix_quality", t->gps.fix_quality);
+    jw_int(&jw, "day", t->gps.day);
+    jw_int(&jw, "month", t->gps.month);
+    jw_int(&jw, "year", t->gps.year);
+    jw_int(&jw, "hour", t->gps.hour);
+    jw_int(&jw, "min", t->gps.min);
+    jw_int(&jw, "sec", t->gps.sec);
+    jw_end_obj(&jw);
+
+    jw_end_obj(&jw);
+
+    if (jw.error) {
+        return -1;
+    }
+    return (int)jw.pos;
+}
+
+static void task_udp_core0(void *pvParameters)
+{
+    uint8_t datagram[sizeof(frame_header_t) + DATAGRAM_MAX_BODY + 1];
+    telemetry_data_t snapshot = {0};
+    uint32_t seq = 0;
+    frame_header_t hdr = {
+        .magic = FRAME_MAGIC,
+        .session = esp_random(),
+        .seq = 0,
+        .tx_us = 0,
+    };
+    struct sockaddr_in dest_addr = {
+        .sin_family = AF_INET,
+        .sin_port = htons(SERVER_PORT),
+    };
+
+    if (inet_pton(AF_INET, SERVER_IP, &dest_addr.sin_addr) <= 0) {
+        ESP_LOGE(TAG, "SERVER_IP non valido: '%s'", SERVER_IP);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+    if (sock < 0) {
+        ESP_LOGE(TAG, "Impossibile creare socket UDP: errno %d", errno);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    ESP_LOGI(TAG, "Task UDP avviato su Core %d -> %s:%d (session 0x%08" PRIx32 ", period %d ms)",
+             xPortGetCoreID(), SERVER_IP, SERVER_PORT, hdr.session, UDP_SEND_PERIOD_MS);
+
+    while (1) {
+        TickType_t mutex_wait = pdMS_TO_TICKS(10);
+        if (xSemaphoreTake(data_mutex, (mutex_wait > 0) ? mutex_wait : 1) == pdTRUE) {
+            snapshot = shared_data;
+            xSemaphoreGive(data_mutex);
+        }
+
+        hdr.seq = seq;
+        hdr.tx_us = esp_timer_get_time();
+
+        int body_len = telemetry_to_json(&snapshot,
+                                         (char *)(datagram + sizeof(hdr)),
+                                         DATAGRAM_MAX_BODY + 1);
+        if (body_len <= 0 || (size_t)body_len > DATAGRAM_MAX_BODY) {
+            ESP_LOGE(TAG, "Serializzazione JSON telemetria fallita o oltre MTU (seq %" PRIu32 ")", seq);
+        } else {
+            size_t pkt_len = sizeof(hdr) + (size_t)body_len;
+            memcpy(datagram, &hdr, sizeof(hdr));
+
+            int err = sendto(sock, datagram, pkt_len, 0,
+                             (struct sockaddr *)&dest_addr, sizeof(dest_addr));
+            if (err < 0) {
+                ESP_LOGE(TAG, "Invio UDP fallito (seq %" PRIu32 "): errno %d", seq, errno);
+            } else if (err != (int)pkt_len) {
+                ESP_LOGW(TAG, "Invio UDP parziale (seq %" PRIu32 "): %d/%u bytes",
+                         seq, err, (unsigned)pkt_len);
+            } else {
+                ESP_LOGD(TAG, "Inviato seq=%" PRIu32 " (%u B datagram, %d B body, t=%lld us)",
+                         seq, (unsigned)pkt_len, body_len, (long long)hdr.tx_us);
+            }
+        }
+
+        seq++;
+        vTaskDelay(pdMS_TO_TICKS(UDP_SEND_PERIOD_MS));
+    }
+
+    close(sock);
+    vTaskDelete(NULL);
+}
+
+/* =========================================================================
  * MAIN
  * ========================================================================= */
 
 void app_main(void)
 {
+    esp_err_t ret = nvs_flash_init();
+    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ret = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(ret);
+
     data_mutex = xSemaphoreCreateMutex();
     if (data_mutex == NULL) {
         ESP_LOGE(TAG, "Errore creazione mutex");
@@ -843,6 +1199,10 @@ void app_main(void)
     // Core 1: Ultrasuoni + IMU BNO08x
     xTaskCreatePinnedToCore(task_us_imu_core1, "task_us_imu", 6144, NULL, 5, NULL, 1);
 
-    // Core 0: GPS (e futuro UDP)
+    // Core 0: GPS e trasmissione UDP
     xTaskCreatePinnedToCore(task_gps_core0, "task_gps", 6144, NULL, 5, NULL, 0);
+
+    if (wifi_init_sta()) {
+        xTaskCreatePinnedToCore(task_udp_core0, "task_udp", 6144, NULL, 5, NULL, 0);
+    }
 }

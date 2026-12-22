@@ -19,8 +19,8 @@
 
 // Target: ESP32 classico (esp32doit-devkit-v1).
 // Non usare GPIO6..GPIO11 (riservati alla flash SPI interna); su ESP32-S3 usare GPIO8/9.
-#define I2C_MASTER_SCL_IO           GPIO_NUM_22
-#define I2C_MASTER_SDA_IO           GPIO_NUM_21
+#define I2C_MASTER_SCL_IO           GPIO_NUM_8
+#define I2C_MASTER_SDA_IO           GPIO_NUM_9
 
 // Pin opzionali (impostare a GPIO_NUM_NC se non collegati)
 #define BNO08X_RST_GPIO             GPIO_NUM_NC
