@@ -10,6 +10,7 @@
 #include "esp_rom_sys.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "sdkconfig.h"
 
 /* --------------------------------------------------------------------------
  * Configurazione I2C e parametri BNO08x
@@ -34,7 +35,7 @@
 #define BNO08X_I2C_ADDR_DEFAULT     0x4A    // DI/SA0 a GND
 #define BNO08X_I2C_ADDR_ALT         0x4B    // DI/SA0 a VDD
 
-#define BNO08X_BOOT_DELAY_MS        300
+#define BNO08X_BOOT_DELAY_MS        800
 #define FCS_LOOP_PERIOD_MS          10      // 10 ms = 100 Hz
 #define FCS_REPORT_INTERVAL_US      (FCS_LOOP_PERIOD_MS * 1000U)
 
@@ -54,6 +55,7 @@
 #define SH2_REPORT_PROD_ID_REQ      0xF9
 #define SH2_REPORT_PROD_ID_RESP     0xF8
 #define SH2_REPORT_SET_FEATURE      0xFD
+#define SH2_REPORT_GET_FEATURE_RESP 0xFC
 #define SH2_REPORT_BASE_TIMESTAMP   0xFB
 #define SH2_REPORT_TIMESTAMP_REBASE 0xFA
 
@@ -141,12 +143,22 @@ static esp_err_t i2c_master_init(void) {
         return err;
     }
 
-    // Tollera il clock stretching del BNO08x (in ESP-IDF 5.1 il timeout e' in cicli APB a 80 MHz, max 20 bit)
+    // Tollera il clock stretching del BNO08x
+#ifdef CONFIG_IDF_TARGET_ESP32
+    // ESP32 classico: timeout lineare in cicli APB (80 MHz), max 20 bit (0xFFFFF ≈ 13.1 ms)
     uint32_t tout_cycles = (uint32_t)BNO08X_SCL_WAIT_US * 80U;
     if (tout_cycles > 0xFFFFFU) {
         tout_cycles = 0xFFFFFU;
     }
-    i2c_set_timeout(I2C_MASTER_NUM, (int)tout_cycles);
+    err = i2c_set_timeout(I2C_MASTER_NUM, (int)tout_cycles);
+#else
+    // ESP32-S3 / C3 / ecc.: registro a 5 bit esponenziale (2^val cicli di clock I2C; max 0x1F)
+    // 21 -> ~26 ms @ 80 MHz o ~52 ms @ 40 MHz XTAL
+    err = i2c_set_timeout(I2C_MASTER_NUM, 21);
+#endif
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "i2c_set_timeout fallito: %s", esp_err_to_name(err));
+    }
 
     return ESP_OK;
 }
@@ -185,18 +197,22 @@ static esp_err_t shtp_send_packet(uint8_t channel, const uint8_t *payload, uint1
     frame[0] = (uint8_t)(total_len & 0xFF);
     frame[1] = (uint8_t)((total_len >> 8) & 0x7F);
     frame[2] = channel;
-    frame[3] = shtp_tx_seq[channel]++;
+    frame[3] = shtp_tx_seq[channel];
     if (payload_len > 0) {
         memcpy(&frame[4], payload, payload_len);
     }
 
-    return i2c_master_write_to_device(
+    esp_err_t err = i2c_master_write_to_device(
         I2C_MASTER_NUM,
         bno_dev_addr,
         frame,
         total_len,
         pdMS_TO_TICKS(I2C_MASTER_TIMEOUT_MS)
     );
+    if (err == ESP_OK) {
+        shtp_tx_seq[channel]++;
+    }
+    return err;
 }
 
 // Restituisce: >0 lunghezza pacchetto letto, 0 nessun dato pronto, <0 errore I2C
@@ -314,7 +330,8 @@ static void sh2_parse_input_reports(const uint8_t *pkt, int pkt_len) {
     }
 }
 
-static esp_err_t sh2_enable_sensor(uint8_t sensor_id, uint32_t interval_us) {
+static esp_err_t sh2_enable_sensor(uint8_t sensor_id, uint32_t interval_us,
+                                   uint8_t *rx_buf, size_t rx_cap) {
     uint8_t cmd[17] = {0};
     cmd[0] = SH2_REPORT_SET_FEATURE;
     cmd[1] = sensor_id;
@@ -325,7 +342,43 @@ static esp_err_t sh2_enable_sensor(uint8_t sensor_id, uint32_t interval_us) {
     cmd[8] = (uint8_t)((interval_us >> 24) & 0xFF);
     // cmd[9..16] = batch interval & sensor-specific config (0)
 
-    return shtp_send_packet(SHTP_CH_CONTROL, cmd, sizeof(cmd));
+    esp_err_t err = ESP_FAIL;
+    for (int attempt = 1; attempt <= 5; attempt++) {
+        err = shtp_send_packet(SHTP_CH_CONTROL, cmd, sizeof(cmd));
+        if (err == ESP_OK) {
+            break;
+        }
+        ESP_LOGW(TAG, "SET_FEATURE 0x%02X tentativo %d fallito: %s",
+                 sensor_id, attempt, esp_err_to_name(err));
+        vTaskDelay(pdMS_TO_TICKS(50));
+        // Svuota eventuali pacchetti pendenti prima di riprovare
+        for (int i = 0; i < 4; i++) {
+            if (shtp_read_packet(rx_buf, rx_cap) <= 0) {
+                break;
+            }
+        }
+    }
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    // Attende la risposta Get Feature Response (0xFC) drenando i pacchetti in coda
+    // (evita di inviare il comando successivo mentre il BNO08x sta avviando i sensori)
+    for (int wait = 0; wait < 10; wait++) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+        for (int i = 0; i < 4; i++) {
+            int len = shtp_read_packet(rx_buf, rx_cap);
+            if (len <= 0) {
+                break;
+            }
+            if (len >= 6 && rx_buf[2] == SHTP_CH_CONTROL &&
+                rx_buf[4] == SH2_REPORT_GET_FEATURE_RESP && rx_buf[5] == sensor_id) {
+                return ESP_OK;
+            }
+        }
+    }
+
+    return ESP_OK;
 }
 
 /* --------------------------------------------------------------------------
@@ -358,9 +411,10 @@ static esp_err_t bno08x_setup(void) {
 
     // Soft reset via SHTP Executable Channel (Channel 1)
     uint8_t reset_cmd = SH2_EXEC_CMD_RESET;
-    if (shtp_send_packet(SHTP_CH_EXECUTABLE, &reset_cmd, 1) != ESP_OK) {
-        ESP_LOGE(TAG, "Invio soft reset BNO08x fallito");
-        return ESP_FAIL;
+    esp_err_t err = shtp_send_packet(SHTP_CH_EXECUTABLE, &reset_cmd, 1);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Invio soft reset BNO08x fallito: %s", esp_err_to_name(err));
+        return err;
     }
     memset(shtp_tx_seq, 0, sizeof(shtp_tx_seq));
     vTaskDelay(pdMS_TO_TICKS(300));
@@ -371,14 +425,15 @@ static esp_err_t bno08x_setup(void) {
         if (shtp_read_packet(rx_buf, sizeof(rx_buf)) <= 0) {
             break;
         }
-        vTaskDelay(pdMS_TO_TICKS(5));
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 
     // Richiesta Product ID (0xF9) su Channel 2
     const uint8_t prod_req[2] = {SH2_REPORT_PROD_ID_REQ, 0x00};
-    if (shtp_send_packet(SHTP_CH_CONTROL, prod_req, sizeof(prod_req)) != ESP_OK) {
-        ESP_LOGE(TAG, "Invio Product ID Request fallito");
-        return ESP_FAIL;
+    err = shtp_send_packet(SHTP_CH_CONTROL, prod_req, sizeof(prod_req));
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Invio Product ID Request fallito: %s", esp_err_to_name(err));
+        return err;
     }
 
     bool got_prod_id = false;
@@ -405,10 +460,19 @@ static esp_err_t bno08x_setup(void) {
     }
 
     // Abilita Rotation Vector (0x05) e Accelerometro (0x01) a 100 Hz (10000 us)
-    if (sh2_enable_sensor(SH2_SENSOR_ROTATION_VECTOR, FCS_REPORT_INTERVAL_US) != ESP_OK ||
-        sh2_enable_sensor(SH2_SENSOR_ACCELEROMETER, FCS_REPORT_INTERVAL_US) != ESP_OK) {
-        ESP_LOGE(TAG, "Configurazione report SH-2 fallita");
-        return ESP_FAIL;
+    err = sh2_enable_sensor(SH2_SENSOR_ROTATION_VECTOR, FCS_REPORT_INTERVAL_US,
+                            rx_buf, sizeof(rx_buf));
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Abilitazione Rotation Vector SH-2 fallita: %s", esp_err_to_name(err));
+        return err;
+    }
+    vTaskDelay(pdMS_TO_TICKS(50));
+
+    err = sh2_enable_sensor(SH2_SENSOR_ACCELEROMETER, FCS_REPORT_INTERVAL_US,
+                            rx_buf, sizeof(rx_buf));
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Abilitazione Accelerometro SH-2 fallita: %s", esp_err_to_name(err));
+        return err;
     }
 
     return ESP_OK;
